@@ -116,6 +116,13 @@ jobs:
       with:
         python-version: '3.14'
     - uses: gradle/actions/setup-gradle@v6
+    - name: Use my signing key
+      env:
+        KEY: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+      run: |
+        test -n "$KEY" || { echo "Secret DEBUG_KEYSTORE_BASE64 is missing"; exit 1; }
+        mkdir -p ~/.android
+        echo "$KEY" | base64 -d > ~/.android/debug.keystore
     - name: Build APK
       working-directory: android
       run: ./gradlew :app:assembleDebug
