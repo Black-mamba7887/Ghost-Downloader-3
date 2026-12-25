@@ -1,0 +1,835 @@
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index 0e49ae0..7376702 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -9,6 +9,7 @@
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
++    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+         android:maxSdkVersion="29" />
+     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+@@ -150,6 +151,14 @@
+             android:name=".service.KeepAliveActionReceiver"
+             android:exported="false" />
+ 
++        <receiver
++            android:name=".service.QueueScheduleReceiver"
++            android:exported="false">
++            <intent-filter>
++                <action android:name="android.intent.action.BOOT_COMPLETED" />
++            </intent-filter>
++        </receiver>
++
+         <receiver
+             android:name=".service.TaskNoticeActionReceiver"
+             android:exported="false" />
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/MainActivity.kt b/android/app/src/main/java/com/xychr/ghostdownloader/MainActivity.kt
+index e95ccf7..e19ebe2 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/MainActivity.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/MainActivity.kt
+@@ -323,13 +323,17 @@ private fun AppRoot(
+     var pendingSettingsRoute by remember { mutableStateOf<Route?>(null) }
+     val isTasksTopLevel = rememberIsTopLevel(taskNavController, TasksRoute::class)
+     val isSettingsTopLevel = rememberIsTopLevel(settingsNavController, SettingsRoute::class)
+-    val isTopLevel = if (selectedTab == BottomTab.TASKS) isTasksTopLevel else isSettingsTopLevel
++    val isTopLevel = when (selectedTab) {
++        BottomTab.TASKS -> isTasksTopLevel
++        BottomTab.QUEUES -> true
++        BottomTab.SETTINGS -> isSettingsTopLevel
++    }
+ 
+     val backdrop = rememberLayerBackdrop()
+     val bottomContentPadding = liquidBottomBarHeight() + 8.dp
+     val haptics = LocalHapticFeedback.current
+     val focus = LocalFocusManager.current
+-    BackHandler(enabled = isTopLevel && selectedTab == BottomTab.SETTINGS) {
++    BackHandler(enabled = isTopLevel && selectedTab != BottomTab.TASKS) {
+         selectedTab = BottomTab.TASKS
+     }
+     LaunchedEffect(selectedTab) { focus.clearFocus() }
+@@ -419,6 +423,10 @@ private fun AppRoot(
+                             },
+                         )
+                     }
++                    RetainedTab(selectedTab == BottomTab.QUEUES, Modifier.fillMaxSize()) {
++                        com.xychr.ghostdownloader.ui.pages.QueuesPage(
++                            androidx.lifecycle.viewmodel.compose.viewModel(), bottomContentPadding)
++                    }
+                     RetainedTab(selectedTab == BottomTab.SETTINGS, Modifier.fillMaxSize()) {
+                         SettingsNavHost(
+                             navController = settingsNavController,
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/service/QueueSchedule.kt b/android/app/src/main/java/com/xychr/ghostdownloader/service/QueueSchedule.kt
+new file mode 100644
+index 0000000..eaef5ef
+--- /dev/null
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/service/QueueSchedule.kt
+@@ -0,0 +1,126 @@
++package com.xychr.ghostdownloader.service
++
++import android.app.AlarmManager
++import android.app.PendingIntent
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import androidx.compose.runtime.mutableStateMapOf
++import com.xychr.ghostdownloader.bridge.bridge
++import com.xychr.ghostdownloader.model.Task
++import com.xychr.ghostdownloader.model.TaskStatus
++import kotlinx.coroutines.*
++import kotlinx.coroutines.flow.first
++import org.json.JSONArray
++import org.json.JSONObject
++import java.util.Calendar
++
++private const val START = "com.xychr.ghostdownloader.START_QUEUE"
++private const val STOP = "com.xychr.ghostdownloader.STOP_QUEUE"
++
++/** days: bit 0 = Sunday */
++data class DownloadQueue(
++    val name: String, val ids: List<String> = emptyList(), val max: Int = 2,
++    val startAt: String = "", val stopAt: String = "", val days: Int = 127,
++)
++
++object Queues {
++    private fun prefs(context: Context) = context.getSharedPreferences("queues2", Context.MODE_PRIVATE)
++
++    fun all(context: Context): List<DownloadQueue> = prefs(context).all.map { (name, value) ->
++        val json = JSONObject(value as String)
++        val ids = json.getJSONArray("ids")
++        DownloadQueue(name, List(ids.length()) { ids.getString(it) }, json.getInt("max"),
++            json.getString("start"), json.getString("stop"), json.getInt("days"))
++    }.sortedBy { it.name }.ifEmpty { listOf(DownloadQueue("Main download queue")) }
++
++    fun get(context: Context, name: String) = all(context).firstOrNull { it.name == name }
++
++    fun save(context: Context, queue: DownloadQueue) {
++        val json = JSONObject().put("ids", JSONArray(queue.ids)).put("max", queue.max)
++            .put("start", queue.startAt).put("stop", queue.stopAt).put("days", queue.days)
++        prefs(context).edit().putString(queue.name, json.toString()).apply()
++        arm(context, queue.name, START, queue.startAt)
++        arm(context, queue.name, STOP, queue.stopAt)
++    }
++
++    fun delete(context: Context, name: String) {
++        arm(context, name, START, "")
++        arm(context, name, STOP, "")
++        prefs(context).edit().remove(name).apply()
++    }
++
++    fun arm(context: Context, name: String, action: String, time: String) {
++        val intent = Intent(context, QueueScheduleReceiver::class.java)
++            .setAction(action).setData(Uri.fromParts("queue", name, null))
++        val pending = PendingIntent.getBroadcast(
++            context, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++        )
++        val alarms = context.getSystemService(AlarmManager::class.java)
++        if (time.isEmpty()) return alarms.cancel(pending)
++        val (hour, minute) = time.split(":").map(String::toInt)
++        val next = Calendar.getInstance().apply {
++            set(Calendar.HOUR_OF_DAY, hour)
++            set(Calendar.MINUTE, minute)
++            set(Calendar.SECOND, 0)
++            if (timeInMillis <= System.currentTimeMillis() + 1000) add(Calendar.DAY_OF_YEAR, 1)
++        }
++        alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.timeInMillis, pending)
++    }
++}
++
++/** 队列内最多同时下载 max 个，按列表顺序补位 */
++object QueueRunner {
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
++    val running = mutableStateMapOf<String, Job>()
++
++    fun start(context: Context, name: String) {
++        running.remove(name)?.cancel()
++        val app = context.applicationContext
++        running[name] = scope.launch {
++            val started = mutableSetOf<String>()
++            while (isActive) {
++                val tasks = bridge.observe<List<Task>>("tasks").first().associateBy { it.id }
++                val queue = Queues.get(app, name) ?: break
++                if (tasks.isNotEmpty()) {
++                    val active = started.count {
++                        val status = tasks[it]?.status
++                        status != null && status != TaskStatus.COMPLETED && status != TaskStatus.FAILED
++                    }
++                    val pending = queue.ids.mapNotNull { tasks[it] }
++                        .filter { it.status != TaskStatus.COMPLETED && it.id !in started }
++                    if (pending.isEmpty() && active == 0) break
++                    pending.take((queue.max - active).coerceAtLeast(0)).forEach {
++                        started += it.id
++                        bridge.invoke("resume", it.id)
++                    }
++                }
++                delay(2000)
++            }
++            running.remove(name)
++        }
++    }
++
++    fun stop(context: Context, name: String) {
++        running.remove(name)?.cancel()
++        val ids = Queues.get(context, name)?.ids.orEmpty()
++        scope.launch { bridge.invoke("pauseTasks", bridge.encode(ids)) }
++    }
++}
++
++class QueueScheduleReceiver : BroadcastReceiver() {
++    override fun onReceive(context: Context, intent: Intent) {
++        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
++            Queues.all(context).filter { it.startAt.isNotEmpty() || it.stopAt.isNotEmpty() }
++                .forEach { Queues.save(context, it) }
++            return
++        }
++        val name = intent.data?.schemeSpecificPart ?: return
++        val queue = Queues.get(context, name) ?: return
++        Queues.save(context, queue)
++        val today = Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - 1
++        if (intent.action == STOP) QueueRunner.stop(context, name)
++        else if (intent.action == START && queue.days and (1 shl today) != 0) QueueRunner.start(context, name)
++    }
++}
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/liquid/LiquidBottomBar.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/liquid/LiquidBottomBar.kt
+index c5972d2..3fa80fb 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/liquid/LiquidBottomBar.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/liquid/LiquidBottomBar.kt
+@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.dp
+ import com.kyant.backdrop.Backdrop
+ import com.xychr.ghostdownloader.R
+ 
+-enum class BottomTab { TASKS, SETTINGS }
++enum class BottomTab { TASKS, QUEUES, SETTINGS }
+ 
+ @Composable
+ fun LiquidBottomBar(
+@@ -33,7 +33,7 @@ fun LiquidBottomBar(
+     backdrop: Backdrop,
+     modifier: Modifier = Modifier,
+ ) {
+-    val labels = listOf(stringResource(R.string.nav_tasks), stringResource(R.string.nav_settings))
++    val labels = listOf(stringResource(R.string.nav_tasks), "Queues", stringResource(R.string.nav_settings))
+     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
+         LiquidBottomTabs(
+             selectedTabIndex = { selectedTab.ordinal },
+@@ -50,6 +50,7 @@ fun LiquidBottomBar(
+                 val isSelected = tab == selectedTab
+                 val iconRes = when (tab) {
+                     BottomTab.TASKS -> if (isSelected) R.drawable.ic_home_filled else R.drawable.ic_home
++                    BottomTab.QUEUES -> R.drawable.ic_queue
+                     BottomTab.SETTINGS -> if (isSelected) R.drawable.ic_settings_filled else R.drawable.ic_settings
+                 }
+                 LiquidBottomTab {
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskActions.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskActions.kt
+index 747e438..a7e9d8c 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskActions.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskActions.kt
+@@ -13,7 +13,7 @@ import com.xychr.ghostdownloader.model.hasSingleFile
+ enum class TaskAction {
+     FINISH, PAUSE, RESUME, START_SEEDING, STOP_SEEDING,
+     OPEN_FILE, OPEN_FOLDER, SHARE_FILE,
+-    FILES, EDIT, CATEGORY, COPY_URL, COPY_PATH, SHARE_URL, MOVE_TO_FRONT, REDOWNLOAD, CHECKSUM, CANCEL_CHECKSUM, DELETE,
++    FILES, EDIT, CATEGORY, COPY_URL, COPY_PATH, SHARE_URL, MOVE_TO_FRONT, REDOWNLOAD, REFRESH_ADDRESS, CHECKSUM, CANCEL_CHECKSUM, DELETE,
+ }
+ 
+ data class TaskActionSpec(
+@@ -87,6 +87,9 @@ fun buildTaskActions(task: Task, isCategoryEnabled: Boolean): TaskActions {
+         if (task.canEdit && task.status != TaskStatus.COMPLETED) {
+             add(TaskActionSpec(TaskAction.EDIT, R.string.task_edit_options, R.drawable.ic_edit))
+         }
++        if (task.canEdit && task.status != TaskStatus.COMPLETED && task.packId in setOf("http", "github")) {
++            add(TaskActionSpec(TaskAction.REFRESH_ADDRESS, R.string.task_refresh_address, R.drawable.ic_edit))
++        }
+         if (isCategoryEnabled) {
+             add(TaskActionSpec(TaskAction.CATEGORY, R.string.task_change_category, R.drawable.ic_folder))
+         }
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskListState.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskListState.kt
+index 98236ce..a5edd65 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskListState.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskListState.kt
+@@ -2,7 +2,26 @@ package com.xychr.ghostdownloader.ui.components.task
+ 
+ import com.xychr.ghostdownloader.model.*
+ 
+-enum class SortField { CREATED, COMPLETED, NAME, SIZE, QUEUE }
++enum class SortField { CREATED, COMPLETED, NAME, SIZE, QUEUE, STATUS, SPEED }
++
++enum class StatusFilter { ALL, RUNNING, UNFINISHED, FINISHED, FAILED }
++
++fun StatusFilter.matches(task: Task): Boolean = when (this) {
++    StatusFilter.ALL -> true
++    StatusFilter.RUNNING -> task.status == TaskStatus.RUNNING
++    StatusFilter.UNFINISHED -> task.isActive
++    StatusFilter.FINISHED -> task.isFinished
++    StatusFilter.FAILED -> task.status == TaskStatus.FAILED
++}
++
++private val Task.statusRank: Int
++    get() = when (status) {
++        TaskStatus.RUNNING -> 4
++        TaskStatus.WAITING -> 3
++        TaskStatus.PAUSED -> 2
++        TaskStatus.FAILED -> 1
++        else -> 0
++    }
+ 
+ data class TaskListState(
+     val tasks: List<Task> = emptyList(),
+@@ -15,9 +34,11 @@ fun buildTaskOrder(
+     categoryFilter: String?,
+     sortField: SortField,
+     isDescending: Boolean,
++    statusFilter: StatusFilter = StatusFilter.ALL,
+ ): List<Task> {
+     val matched = tasks.filter { task ->
+-        (categoryFilter == null || task.categoryId == categoryFilter) &&
++        statusFilter.matches(task) &&
++            (categoryFilter == null || task.categoryId == categoryFilter) &&
+             (query.isBlank() ||
+                 task.name.contains(query, ignoreCase = true) ||
+                 task.url.contains(query, ignoreCase = true))
+@@ -28,6 +49,8 @@ fun buildTaskOrder(
+         SortField.COMPLETED -> matched.sortedBy { it.completedAt }
+         SortField.NAME -> matched.sortedBy { it.name.lowercase() }
+         SortField.SIZE -> matched.sortedBy { it.fileSize }
++        SortField.STATUS -> matched.sortedBy { it.statusRank }
++        SortField.SPEED -> matched.sortedBy { it.speed }
+     }
+     return if (isDescending) ascending.reversed() else ascending
+ }
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskSelectionBar.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskSelectionBar.kt
+index 18de16e..9679bb8 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskSelectionBar.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskSelectionBar.kt
+@@ -64,6 +64,9 @@ private fun TaskSelectionMenu(
+         // 菜单入口本身不受 isEnabled 约束：提交进行中仍要能调整选择
+         TaskIconButton(R.drawable.ic_more_vert, stringResource(R.string.action_more)) { isOpen = true }
+         DropdownMenu(expanded = isOpen, onDismissRequest = { isOpen = false }) {
++            TaskMenuItem("Add to queue", R.drawable.ic_queue, isEnabled) {
++                isOpen = false; onAction(TaskPageAction.ADD_TO_QUEUE)
++            }
+             TaskMenuItem(stringResource(R.string.task_detail_copy_url), R.drawable.ic_copy, isEnabled) {
+                 isOpen = false; onAction(TaskPageAction.COPY)
+             }
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TasksTopBar.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TasksTopBar.kt
+index c2afa2e..7d44373 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TasksTopBar.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TasksTopBar.kt
+@@ -36,11 +36,14 @@ private val SortField.labelRes: Int
+         SortField.NAME -> R.string.task_sort_name
+         SortField.SIZE -> R.string.task_sort_size
+         SortField.QUEUE -> R.string.task_sort_queue
++        SortField.STATUS -> R.string.task_sort_status
++        SortField.SPEED -> R.string.task_sort_speed
+     }
+ 
+ enum class TaskPageAction {
+     SEARCH, CLOSE_SEARCH, SELECT, CLOSE_SELECTION, START, PAUSE, DELETE, COPY,
+     MOVE_TO_FRONT, REDOWNLOAD, CATEGORIZE, MANAGE_CATEGORIES, SELECT_ALL, SELECT_MISSING, INVERT_SELECTION,
++    GRABBER, ADD_TO_QUEUE,
+ }
+ 
+ /** 搜索和选择是两个独立维度——可以一边搜索一边挑选目标，所以不是互斥的 mode 枚举。 */
+@@ -276,6 +279,9 @@ private fun TaskBarMenu(
+                     menu = MenuLevel.CLOSED; onAction(TaskPageAction.SELECT)
+                 }
+                 TaskMenuItem(stringResource(R.string.task_sort), R.drawable.ic_sort) { menu = MenuLevel.SORT }
++                TaskMenuItem("Link grabber", R.drawable.ic_cat_link) {
++                    menu = MenuLevel.CLOSED; onAction(TaskPageAction.GRABBER)
++                }
+                 TaskMenuItem(stringResource(R.string.category_manage), R.drawable.ic_folder) {
+                     menu = MenuLevel.CLOSED; onAction(TaskPageAction.MANAGE_CATEGORIES)
+                 }
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/navigation/TaskNavHost.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/navigation/TaskNavHost.kt
+index e84995e..68c8316 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/ui/navigation/TaskNavHost.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/navigation/TaskNavHost.kt
+@@ -79,6 +79,7 @@ internal fun TaskNavHost(
+                             viewModel = taskViewModel,
+                             settingsViewModel = settingsViewModel,
+                             bottomContentPadding = bottomContentPadding,
++                            onGrab = { draft.addUrls(it); navigate(DraftRoute) },
+                         )
+                     }
+                 }
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/QueuesGrabber.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/QueuesGrabber.kt
+new file mode 100644
+index 0000000..114a8ea
+--- /dev/null
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/QueuesGrabber.kt
+@@ -0,0 +1,160 @@
++package com.xychr.ghostdownloader.ui.pages
++
++import android.content.Context
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.*
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.*
++import androidx.compose.runtime.*
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.unit.dp
++import com.xychr.ghostdownloader.bridge.bridge
++import com.xychr.ghostdownloader.i18n.engineText
++import com.xychr.ghostdownloader.model.Task
++import com.xychr.ghostdownloader.model.TaskOptions
++import android.content.ClipboardManager
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import java.net.HttpURLConnection
++import java.net.URL
++
++@Composable
++private fun CheckRow(text: String, checked: Boolean, onToggle: () -> Unit) {
++    Row(Modifier.fillMaxWidth().clickable(onClick = onToggle), verticalAlignment = Alignment.CenterVertically) {
++        Checkbox(checked, { onToggle() })
++        Text(text, maxLines = 2)
++    }
++}
++
++private val linkPattern = Regex("""(?:href|src)\s*=\s*["']([^"'#]+)["']""", RegexOption.IGNORE_CASE)
++private val pageTypes = setOf("", "html", "htm", "php", "asp", "aspx", "css", "js")
++
++private fun grabLinks(page: String, types: Set<String>): List<String> {
++    val connection = URL(page).openConnection() as HttpURLConnection
++    connection.connectTimeout = 15000
++    connection.readTimeout = 15000
++    connection.setRequestProperty("User-Agent", "Mozilla/5.0")
++    try {
++        val html = connection.inputStream.bufferedReader().use { reader ->
++            val text = StringBuilder()
++            val buffer = CharArray(8192)
++            while (text.length < 3_000_000) {
++                val count = reader.read(buffer)
++                if (count < 0) break
++                text.appendRange(buffer, 0, count)
++            }
++            text.toString()
++        }
++        val base = connection.url
++        return linkPattern.findAll(html).mapNotNull { match ->
++            runCatching { URL(base, match.groupValues[1].replace("&amp;", "&")) }.getOrNull()
++        }.filter { link ->
++            val type = link.path.substringAfterLast('/').substringAfterLast('.', "").lowercase()
++            link.protocol.startsWith("http") && if (types.isEmpty()) type !in pageTypes else type in types
++        }.map { it.toString() }.distinct().toList()
++    } finally {
++        connection.disconnect()
++    }
++}
++
++@Composable
++fun GrabberDialog(onAdd: (String) -> Unit, onDismiss: () -> Unit) {
++    val scope = rememberCoroutineScope()
++    var page by remember { mutableStateOf("") }
++    var types by remember { mutableStateOf("") }
++    var links by remember { mutableStateOf<List<String>>(emptyList()) }
++    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
++    var message by remember { mutableStateOf("") }
++    var isLoading by remember { mutableStateOf(false) }
++    AlertDialog(
++        onDismissRequest = onDismiss,
++        title = { Text("Link grabber") },
++        text = {
++            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
++                OutlinedTextField(page, { page = it }, label = { Text("Page address") }, singleLine = true)
++                OutlinedTextField(types, { types = it }, label = { Text("File types (apk,zip) - empty = all") }, singleLine = true)
++                TextButton(
++                    enabled = page.isNotBlank() && !isLoading,
++                    onClick = {
++                        isLoading = true
++                        message = "Loading..."
++                        links = emptyList()
++                        selected = emptySet()
++                        val address = page.trim().let { if ("://" in it) it else "https://$it" }
++                        val wanted = types.lowercase().split(',', ' ').map { it.trim().removePrefix(".") }
++                            .filter { it.isNotEmpty() }.toSet()
++                        scope.launch {
++                            val result = withContext(Dispatchers.IO) { runCatching { grabLinks(address, wanted) } }
++                            links = result.getOrDefault(emptyList())
++                            message = result.exceptionOrNull()?.let { "Failed: ${it.message}" } ?: "${links.size} links found"
++                            isLoading = false
++                        }
++                    },
++                ) { Text("Find links") }
++                Text(message)
++                if (links.isNotEmpty()) CheckRow("Select all", selected.size == links.size) {
++                    selected = if (selected.size == links.size) emptySet() else links.toSet()
++                }
++                links.take(200).forEach { link ->
++                    CheckRow(link.substringAfterLast('/').ifEmpty { link }, link in selected) {
++                        selected = if (link in selected) selected - link else selected + link
++                    }
++                }
++            }
++        },
++        confirmButton = {
++            TextButton({ onAdd(links.filter { it in selected }.joinToString("\n")) }, enabled = selected.isNotEmpty()) {
++                Text("Add (${selected.size})")
++            }
++        },
++        dismissButton = { TextButton(onDismiss) { Text("Close") } },
++    )
++}
++
++@Composable
++fun RefreshAddressDialog(task: Task, onDismiss: () -> Unit) {
++    val context = LocalContext.current
++    val scope = rememberCoroutineScope()
++    var address by remember { mutableStateOf("") }
++    var message by remember { mutableStateOf("") }
++    var isWorking by remember { mutableStateOf(false) }
++    AlertDialog(
++        onDismissRequest = { if (!isWorking) onDismiss() },
++        title = { Text("Refresh download address") },
++        text = {
++            Column {
++                Text(task.name, maxLines = 2)
++                OutlinedTextField(address, { address = it }, label = { Text("New link") }, singleLine = true)
++                TextButton({
++                    val clip = context.getSystemService(ClipboardManager::class.java).primaryClip
++                    address = clip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
++                }) { Text("Paste link") }
++                Text(message)
++            }
++        },
++        confirmButton = {
++            TextButton(enabled = address.isNotBlank() && !isWorking, onClick = {
++                isWorking = true
++                message = "Checking link..."
++                scope.launch {
++                    try {
++                        val options: TaskOptions = bridge.query("taskOptions", task.id)
++                        bridge.invoke("applyTaskEdit", task.id, bridge.encode(options.copy(url = address.trim())))
++                        onDismiss()
++                    } catch (failure: CancellationException) {
++                        throw failure
++                    } catch (failure: Exception) {
++                        message = context.engineText(failure)
++                        isWorking = false
++                    }
++                }
++            }) { Text("Apply") }
++        },
++        dismissButton = { TextButton(onDismiss, enabled = !isWorking) { Text("Cancel") } },
++    )
++}
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/QueuesPage.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/QueuesPage.kt
+new file mode 100644
+index 0000000..06c4084
+--- /dev/null
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/QueuesPage.kt
+@@ -0,0 +1,128 @@
++package com.xychr.ghostdownloader.ui.pages
++
++import android.app.TimePickerDialog
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.horizontalScroll
++import androidx.compose.foundation.layout.*
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.*
++import androidx.compose.runtime.*
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.unit.Dp
++import androidx.compose.ui.unit.dp
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import com.xychr.ghostdownloader.service.DownloadQueue
++import com.xychr.ghostdownloader.service.QueueRunner
++import com.xychr.ghostdownloader.service.Queues
++import com.xychr.ghostdownloader.ui.components.task.TaskViewModel
++import java.util.Locale
++
++@Composable
++fun QueuesPage(viewModel: TaskViewModel, bottomPadding: Dp) {
++    val context = LocalContext.current
++    val tasks by viewModel.state.collectAsStateWithLifecycle()
++    var queues by remember { mutableStateOf(Queues.all(context)) }
++    var newName by remember { mutableStateOf("") }
++    fun refresh() { queues = Queues.all(context) }
++    fun save(queue: DownloadQueue) { Queues.save(context, queue); refresh() }
++    // 其他页面也会往队列里添加任务
++    LaunchedEffect(Unit) { while (true) { refresh(); kotlinx.coroutines.delay(1000) } }
++    fun pickTime(onPick: (String) -> Unit) = TimePickerDialog(
++        context, { _, h, m -> onPick("%02d:%02d".format(Locale.US, h, m)) }, 2, 0, true,
++    ).show()
++
++    Column(
++        Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState())
++            .padding(16.dp).padding(bottom = bottomPadding),
++        verticalArrangement = Arrangement.spacedBy(12.dp),
++    ) {
++        Text("Queues", style = MaterialTheme.typography.headlineMedium)
++        queues.forEach { queue ->
++            val items = queue.ids.mapNotNull { id -> tasks.tasks.firstOrNull { it.id == id } }
++            val isRunning = queue.name in QueueRunner.running
++            var isOpen by remember(queue.name) { mutableStateOf(false) }
++            Card(Modifier.fillMaxWidth()) {
++                Column(Modifier.padding(16.dp)) {
++                    Row(Modifier.clickable { isOpen = !isOpen }, verticalAlignment = Alignment.CenterVertically) {
++                        Column(Modifier.weight(1f)) {
++                            Text(queue.name, style = MaterialTheme.typography.titleMedium)
++                            Text("${items.size} downloads · " + if (queue.startAt.isEmpty()) "Not scheduled" else "Starts ${queue.startAt}")
++                        }
++                        Button({
++                            if (isRunning) QueueRunner.stop(context, queue.name)
++                            else { Queues.save(context, queue); QueueRunner.start(context, queue.name) }
++                        }, enabled = items.isNotEmpty()) { Text(if (isRunning) "Stop" else "Start") }
++                    }
++                    if (!isOpen) return@Column
++                    Row(verticalAlignment = Alignment.CenterVertically) {
++                        Text("Simultaneous: ${queue.max}", Modifier.weight(1f))
++                        TextButton({ save(queue.copy(max = (queue.max - 1).coerceAtLeast(1))) }) { Text("-") }
++                        TextButton({ save(queue.copy(max = (queue.max + 1).coerceAtMost(10))) }) { Text("+") }
++                    }
++                    Row {
++                        TextButton({ pickTime { save(queue.copy(startAt = it)) } }) { Text("Start at ${queue.startAt.ifEmpty { "--" }}") }
++                        TextButton({ pickTime { save(queue.copy(stopAt = it)) } }) { Text("Stop at ${queue.stopAt.ifEmpty { "--" }}") }
++                        TextButton({ save(queue.copy(startAt = "", stopAt = "")) }) { Text("Clear") }
++                    }
++                    Row(Modifier.horizontalScroll(rememberScrollState())) {
++                        listOf("Su", "Mo", "Tu", "We", "Th", "Fr", "Sa").forEachIndexed { day, label ->
++                            FilterChip(queue.days and (1 shl day) != 0, { save(queue.copy(days = queue.days xor (1 shl day))) }, { Text(label) })
++                        }
++                    }
++                    items.forEachIndexed { index, task ->
++                        fun move(step: Int) {
++                            val ids = items.map { it.id }.toMutableList()
++                            ids.add(index + step, ids.removeAt(index))
++                            save(queue.copy(ids = ids))
++                        }
++                        Text(task.name, maxLines = 1)
++                        Row {
++                            TextButton({ move(-1) }, enabled = index > 0) { Text("Up") }
++                            TextButton({ move(1) }, enabled = index < items.lastIndex) { Text("Down") }
++                            TextButton({ save(queue.copy(ids = queue.ids - task.id)) }) { Text("Remove") }
++                        }
++                    }
++                    TextButton({ QueueRunner.stop(context, queue.name); Queues.delete(context, queue.name); refresh() }) {
++                        Text("Delete queue")
++                    }
++                }
++            }
++        }
++        OutlinedTextField(newName, { newName = it }, label = { Text("New queue name") }, singleLine = true)
++        Button(
++            { queues.forEach { Queues.save(context, it) }; save(DownloadQueue(newName.trim())); newName = "" },
++            enabled = newName.isNotBlank() && queues.none { it.name == newName.trim() },
++        ) { Text("New queue") }
++    }
++}
++
++@Composable
++fun AddToQueueDialog(taskIds: List<String>, onDone: () -> Unit) {
++    val context = LocalContext.current
++    val queues = remember { Queues.all(context) }
++    var newName by remember { mutableStateOf("") }
++    fun add(queue: DownloadQueue) {
++        // 一个任务只属于一个队列
++        queues.filter { it.name != queue.name }.forEach { Queues.save(context, it.copy(ids = it.ids - taskIds.toSet())) }
++        Queues.save(context, queue.copy(ids = (queue.ids + taskIds).distinct()))
++        onDone()
++    }
++    AlertDialog(
++        onDismissRequest = onDone,
++        title = { Text("Add to queue") },
++        text = {
++            Column(Modifier.verticalScroll(rememberScrollState())) {
++                queues.forEach { queue ->
++                    TextButton({ add(queue) }, Modifier.fillMaxWidth()) { Text(queue.name) }
++                }
++                OutlinedTextField(newName, { newName = it }, label = { Text("Create new queue") }, singleLine = true)
++                TextButton({ add(DownloadQueue(newName.trim())) },
++                    enabled = newName.isNotBlank() && queues.none { it.name == newName.trim() }) { Text("Create and add") }
++            }
++        },
++        confirmButton = { TextButton(onDone) { Text("Cancel") } },
++    )
++}
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TaskDetailPage.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TaskDetailPage.kt
+index f275b0c..1aa1872 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TaskDetailPage.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TaskDetailPage.kt
+@@ -256,6 +256,7 @@ fun TaskDetailPage(
+     var shouldRedownload by remember { mutableStateOf(false) }
+     var shouldCategorize by remember { mutableStateOf(false) }
+     var isChecksumSheetOpen by remember { mutableStateOf(false) }
++    var isRefreshOpen by remember { mutableStateOf(false) }
+ 
+     val copiedLabel = stringResource(R.string.task_detail_copied)
+     fun copyText(text: String) {
+@@ -286,6 +287,7 @@ fun TaskDetailPage(
+             TaskAction.SHARE_URL -> context.shareText(task.url)
+             TaskAction.MOVE_TO_FRONT -> viewModel.moveToFront()
+             TaskAction.REDOWNLOAD -> shouldRedownload = true
++            TaskAction.REFRESH_ADDRESS -> isRefreshOpen = true
+             TaskAction.CHECKSUM -> isChecksumSheetOpen = true
+             TaskAction.CANCEL_CHECKSUM -> viewModel.cancelChecksum()
+             TaskAction.DELETE -> isDeleting = true
+@@ -432,6 +434,7 @@ fun TaskDetailPage(
+         }
+     }
+ 
++    if (isRefreshOpen) RefreshAddressDialog(task) { isRefreshOpen = false }
+     if (isChecksumSheetOpen) ChecksumSheet(
+         computed = task.checksums.keys,
+         onStart = viewModel::startChecksum,
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TasksPage.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TasksPage.kt
+index 068795f..bbb58e6 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TasksPage.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TasksPage.kt
+@@ -19,6 +19,9 @@ import androidx.compose.animation.slideInVertically
+ import androidx.compose.animation.slideOutVertically
+ import androidx.compose.foundation.background
+ import androidx.compose.foundation.combinedClickable
++import androidx.compose.foundation.horizontalScroll
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.material3.FilterChip
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.calculateEndPadding
+ import androidx.compose.foundation.layout.calculateStartPadding
+@@ -98,7 +101,11 @@ fun TasksPage(
+     viewModel: TaskViewModel,
+     settingsViewModel: SettingsViewModel,
+     bottomContentPadding: Dp = 0.dp,
++    onGrab: (String) -> Unit = {},
+ ) {
++    var queueTaskIds by remember { mutableStateOf<List<String>>(emptyList()) }
++    var refreshTask by remember { mutableStateOf<Task?>(null) }
++    var isGrabberOpen by remember { mutableStateOf(false) }
+     val taskState by viewModel.state.collectAsStateWithLifecycle()
+     val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
+     val allTasks = taskState.tasks
+@@ -109,6 +116,7 @@ fun TasksPage(
+         if (!categoryState.isEnabled || categoryFilter?.let { it.isNotEmpty() &&
+             categoryState.categories.none { category -> category.categoryId == it } } == true) categoryFilter = null
+     }
++    var statusFilter by rememberSaveable { mutableStateOf(StatusFilter.ALL) }
+     val context = LocalContext.current
+     val scope = rememberCoroutineScope()
+     val snackbarHostState = LocalSnackbar.current
+@@ -126,8 +134,8 @@ fun TasksPage(
+     var redownloadIds by remember { mutableStateOf<List<String>>(emptyList()) }
+     var checksumTask by remember { mutableStateOf<Task?>(null) }
+ 
+-    val visibleTasks = remember(allTasks, query, isSearching, sortField, isDescending, categoryFilter) {
+-        buildTaskOrder(allTasks, if (isSearching) query else "", categoryFilter, sortField, isDescending)
++    val visibleTasks = remember(allTasks, query, isSearching, sortField, isDescending, categoryFilter, statusFilter) {
++        buildTaskOrder(allTasks, if (isSearching) query else "", categoryFilter, sortField, isDescending, statusFilter)
+     }
+     val sections = remember(visibleTasks, selection.isActive, selectedSections) {
+         buildTaskSections(visibleTasks, if (selection.isActive) selectedSections else emptyMap())
+@@ -161,6 +169,8 @@ fun TasksPage(
+     fun runPageAction(action: TaskPageAction) {
+         when (action) {
+             TaskPageAction.SEARCH -> isSearching = true
++            TaskPageAction.GRABBER -> isGrabberOpen = true
++            TaskPageAction.ADD_TO_QUEUE -> queueTaskIds = selection.selectedIds.toList()
+             TaskPageAction.CLOSE_SEARCH -> closeSearch()
+             TaskPageAction.CLOSE_SELECTION -> selection.clear()
+             TaskPageAction.SELECT -> startSelection()
+@@ -248,6 +258,7 @@ fun TasksPage(
+                     categories = categoryState.categories,
+                     onSelect = { categoryFilter = it },
+                 )
++                StatusFilterRow(allTasks, statusFilter) { statusFilter = it }
+                 if (visibleTasks.isEmpty()) {
+                     if (!taskState.hasLoaded) Box(Modifier.weight(1f).fillMaxWidth())
+                     else EmptyState(
+@@ -336,6 +347,7 @@ fun TasksPage(
+                                             }
+                                             TaskAction.MOVE_TO_FRONT -> viewModel.moveToFront(listOf(task.id))
+                                             TaskAction.CHECKSUM -> checksumTask = task
++                                            TaskAction.REFRESH_ADDRESS -> refreshTask = task
+                                             TaskAction.CANCEL_CHECKSUM -> viewModel.cancelChecksum(task.id)
+                                             TaskAction.DELETE -> deleteIds = listOf(task.id)
+                                             TaskAction.REDOWNLOAD -> redownloadIds = listOf(task.id)
+@@ -366,6 +378,12 @@ fun TasksPage(
+         }
+     }
+ 
++    if (queueTaskIds.isNotEmpty()) AddToQueueDialog(queueTaskIds) { queueTaskIds = emptyList(); selection.clear() }
++    if (isGrabberOpen) GrabberDialog(
++        onAdd = { isGrabberOpen = false; onGrab(it) },
++        onDismiss = { isGrabberOpen = false },
++    )
++    refreshTask?.let { RefreshAddressDialog(it) { refreshTask = null } }
+     if (deleteIds.isNotEmpty()) {
+         DeleteTasksDialog(
+             count = deleteIds.size,
+@@ -430,6 +448,32 @@ fun TasksPage(
+     }
+ }
+ 
++@Composable
++private fun StatusFilterRow(tasks: List<Task>, selected: StatusFilter, onSelect: (StatusFilter) -> Unit) {
++    Row(
++        modifier = Modifier.fillMaxWidth()
++            .horizontalScroll(rememberScrollState())
++            .padding(horizontal = 16.dp, vertical = 4.dp),
++        horizontalArrangement = Arrangement.spacedBy(8.dp),
++    ) {
++        StatusFilter.entries.forEach { filter ->
++            val label = when (filter) {
++                StatusFilter.ALL -> R.string.task_status_all
++                StatusFilter.RUNNING -> R.string.task_status_running
++                StatusFilter.UNFINISHED -> R.string.task_unfinished
++                StatusFilter.FINISHED -> R.string.task_filter_completed
++                StatusFilter.FAILED -> R.string.task_status_failed
++            }
++            val count = tasks.count { filter.matches(it) }
++            FilterChip(
++                selected = filter == selected,
++                onClick = { onSelect(filter) },
++                label = { Text("${stringResource(label)} ($count)") },
++            )
++        }
++    }
++}
++
+ @Composable
+ private fun TaskSection(
+     title: String,
+diff --git a/android/app/src/main/res/drawable/ic_queue.xml b/android/app/src/main/res/drawable/ic_queue.xml
+new file mode 100644
+index 0000000..9c9c0ea
+--- /dev/null
++++ b/android/app/src/main/res/drawable/ic_queue.xml
+@@ -0,0 +1,3 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#FF000000" android:pathData="M3,5h18v2H3zM3,11h18v2H3zM3,17h12v2H3z"/>
++</vector>
+diff --git a/android/app/src/main/res/values-en/strings_tasks.xml b/android/app/src/main/res/values-en/strings_tasks.xml
+index 25d20cf..fabc133 100644
+--- a/android/app/src/main/res/values-en/strings_tasks.xml
++++ b/android/app/src/main/res/values-en/strings_tasks.xml
+@@ -154,4 +154,8 @@
+     <string name="sort_upload">Upload</string>
+     <string name="sort_progress">Progress</string>
+     <string name="sort_status">Status</string>
++    <string name="task_sort_status">Status</string>
++    <string name="task_sort_speed">Speed</string>
++    <string name="task_status_all">All</string>
++    <string name="task_refresh_address">Refresh download address</string>
+ </resources>
+diff --git a/android/app/src/main/res/values/strings_tasks.xml b/android/app/src/main/res/values/strings_tasks.xml
+index 883e4ea..0810836 100644
+--- a/android/app/src/main/res/values/strings_tasks.xml
++++ b/android/app/src/main/res/values/strings_tasks.xml
+@@ -163,4 +163,8 @@
+     <string name="sort_upload">上传速度</string>
+     <string name="sort_progress">进度</string>
+     <string name="sort_status">状态</string>
++    <string name="task_sort_status">状态</string>
++    <string name="task_sort_speed">速度</string>
++    <string name="task_status_all">全部</string>
++    <string name="task_refresh_address">刷新下载地址</string>
+ </resources>
