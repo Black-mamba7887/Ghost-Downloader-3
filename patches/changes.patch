@@ -1,0 +1,169 @@
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskListState.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskListState.kt
+index 98236ce..a5edd65 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskListState.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TaskListState.kt
+@@ -2,7 +2,26 @@ package com.xychr.ghostdownloader.ui.components.task
+ 
+ import com.xychr.ghostdownloader.model.*
+ 
+-enum class SortField { CREATED, COMPLETED, NAME, SIZE, QUEUE }
++enum class SortField { CREATED, COMPLETED, NAME, SIZE, QUEUE, STATUS, SPEED }
++
++enum class StatusFilter { ALL, RUNNING, UNFINISHED, FINISHED, FAILED }
++
++fun StatusFilter.matches(task: Task): Boolean = when (this) {
++    StatusFilter.ALL -> true
++    StatusFilter.RUNNING -> task.status == TaskStatus.RUNNING
++    StatusFilter.UNFINISHED -> task.isActive
++    StatusFilter.FINISHED -> task.isFinished
++    StatusFilter.FAILED -> task.status == TaskStatus.FAILED
++}
++
++private val Task.statusRank: Int
++    get() = when (status) {
++        TaskStatus.RUNNING -> 4
++        TaskStatus.WAITING -> 3
++        TaskStatus.PAUSED -> 2
++        TaskStatus.FAILED -> 1
++        else -> 0
++    }
+ 
+ data class TaskListState(
+     val tasks: List<Task> = emptyList(),
+@@ -15,9 +34,11 @@ fun buildTaskOrder(
+     categoryFilter: String?,
+     sortField: SortField,
+     isDescending: Boolean,
++    statusFilter: StatusFilter = StatusFilter.ALL,
+ ): List<Task> {
+     val matched = tasks.filter { task ->
+-        (categoryFilter == null || task.categoryId == categoryFilter) &&
++        statusFilter.matches(task) &&
++            (categoryFilter == null || task.categoryId == categoryFilter) &&
+             (query.isBlank() ||
+                 task.name.contains(query, ignoreCase = true) ||
+                 task.url.contains(query, ignoreCase = true))
+@@ -28,6 +49,8 @@ fun buildTaskOrder(
+         SortField.COMPLETED -> matched.sortedBy { it.completedAt }
+         SortField.NAME -> matched.sortedBy { it.name.lowercase() }
+         SortField.SIZE -> matched.sortedBy { it.fileSize }
++        SortField.STATUS -> matched.sortedBy { it.statusRank }
++        SortField.SPEED -> matched.sortedBy { it.speed }
+     }
+     return if (isDescending) ascending.reversed() else ascending
+ }
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TasksTopBar.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TasksTopBar.kt
+index c2afa2e..d2fb79c 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TasksTopBar.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/components/task/TasksTopBar.kt
+@@ -36,6 +36,8 @@ private val SortField.labelRes: Int
+         SortField.NAME -> R.string.task_sort_name
+         SortField.SIZE -> R.string.task_sort_size
+         SortField.QUEUE -> R.string.task_sort_queue
++        SortField.STATUS -> R.string.task_sort_status
++        SortField.SPEED -> R.string.task_sort_speed
+     }
+ 
+ enum class TaskPageAction {
+diff --git a/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TasksPage.kt b/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TasksPage.kt
+index 068795f..d3680bb 100644
+--- a/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TasksPage.kt
++++ b/android/app/src/main/java/com/xychr/ghostdownloader/ui/pages/TasksPage.kt
+@@ -19,6 +19,9 @@ import androidx.compose.animation.slideInVertically
+ import androidx.compose.animation.slideOutVertically
+ import androidx.compose.foundation.background
+ import androidx.compose.foundation.combinedClickable
++import androidx.compose.foundation.horizontalScroll
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.material3.FilterChip
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.calculateEndPadding
+ import androidx.compose.foundation.layout.calculateStartPadding
+@@ -109,6 +112,7 @@ fun TasksPage(
+         if (!categoryState.isEnabled || categoryFilter?.let { it.isNotEmpty() &&
+             categoryState.categories.none { category -> category.categoryId == it } } == true) categoryFilter = null
+     }
++    var statusFilter by rememberSaveable { mutableStateOf(StatusFilter.ALL) }
+     val context = LocalContext.current
+     val scope = rememberCoroutineScope()
+     val snackbarHostState = LocalSnackbar.current
+@@ -126,8 +130,8 @@ fun TasksPage(
+     var redownloadIds by remember { mutableStateOf<List<String>>(emptyList()) }
+     var checksumTask by remember { mutableStateOf<Task?>(null) }
+ 
+-    val visibleTasks = remember(allTasks, query, isSearching, sortField, isDescending, categoryFilter) {
+-        buildTaskOrder(allTasks, if (isSearching) query else "", categoryFilter, sortField, isDescending)
++    val visibleTasks = remember(allTasks, query, isSearching, sortField, isDescending, categoryFilter, statusFilter) {
++        buildTaskOrder(allTasks, if (isSearching) query else "", categoryFilter, sortField, isDescending, statusFilter)
+     }
+     val sections = remember(visibleTasks, selection.isActive, selectedSections) {
+         buildTaskSections(visibleTasks, if (selection.isActive) selectedSections else emptyMap())
+@@ -248,6 +252,7 @@ fun TasksPage(
+                     categories = categoryState.categories,
+                     onSelect = { categoryFilter = it },
+                 )
++                StatusFilterRow(allTasks, statusFilter) { statusFilter = it }
+                 if (visibleTasks.isEmpty()) {
+                     if (!taskState.hasLoaded) Box(Modifier.weight(1f).fillMaxWidth())
+                     else EmptyState(
+@@ -430,6 +435,32 @@ fun TasksPage(
+     }
+ }
+ 
++@Composable
++private fun StatusFilterRow(tasks: List<Task>, selected: StatusFilter, onSelect: (StatusFilter) -> Unit) {
++    Row(
++        modifier = Modifier.fillMaxWidth()
++            .horizontalScroll(rememberScrollState())
++            .padding(horizontal = 16.dp, vertical = 4.dp),
++        horizontalArrangement = Arrangement.spacedBy(8.dp),
++    ) {
++        StatusFilter.entries.forEach { filter ->
++            val label = when (filter) {
++                StatusFilter.ALL -> R.string.task_status_all
++                StatusFilter.RUNNING -> R.string.task_status_running
++                StatusFilter.UNFINISHED -> R.string.task_unfinished
++                StatusFilter.FINISHED -> R.string.task_filter_completed
++                StatusFilter.FAILED -> R.string.task_status_failed
++            }
++            val count = tasks.count { filter.matches(it) }
++            FilterChip(
++                selected = filter == selected,
++                onClick = { onSelect(filter) },
++                label = { Text("${stringResource(label)} ($count)") },
++            )
++        }
++    }
++}
++
+ @Composable
+ private fun TaskSection(
+     title: String,
+diff --git a/android/app/src/main/res/values-en/strings_tasks.xml b/android/app/src/main/res/values-en/strings_tasks.xml
+index 25d20cf..e57fc48 100644
+--- a/android/app/src/main/res/values-en/strings_tasks.xml
++++ b/android/app/src/main/res/values-en/strings_tasks.xml
+@@ -154,4 +154,9 @@
+     <string name="sort_upload">Upload</string>
+     <string name="sort_progress">Progress</string>
+     <string name="sort_status">Status</string>
++    <string name="task_sort_status">Status</string>
++    <string name="task_sort_speed">Speed</string>
++    <string name="task_status_all">All</string>
++    <string name="task_status_running">Running</string>
++    <string name="task_status_failed">Failed</string>
+ </resources>
+diff --git a/android/app/src/main/res/values/strings_tasks.xml b/android/app/src/main/res/values/strings_tasks.xml
+index 883e4ea..1389a50 100644
+--- a/android/app/src/main/res/values/strings_tasks.xml
++++ b/android/app/src/main/res/values/strings_tasks.xml
+@@ -163,4 +163,9 @@
+     <string name="sort_upload">上传速度</string>
+     <string name="sort_progress">进度</string>
+     <string name="sort_status">状态</string>
++    <string name="task_sort_status">状态</string>
++    <string name="task_sort_speed">速度</string>
++    <string name="task_status_all">全部</string>
++    <string name="task_status_running">下载中</string>
++    <string name="task_status_failed">失败</string>
+ </resources>
