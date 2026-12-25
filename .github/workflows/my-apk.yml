@@ -89,7 +89,7 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v7
     - name: Apply my changes
-      run: git apply patches/changes.patch
+      run: git apply "$(ls -v patches/*.patch | tail -1)"
     - name: Free disk space
       run: "sudo rm -rf /usr/share/dotnet /opt/ghc \\\n  /usr/local/share/boost /usr/local/share/powershell /opt/hostedtoolcache/CodeQL \\\n  \"${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}\" || true\nsudo docker image prune -af || true\ndf -h /\n"
     - uses: actions/download-artifact@v8
