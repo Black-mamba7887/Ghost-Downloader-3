@@ -61,9 +61,8 @@ jobs:
         ref: v4.7.3
     - uses: actions/checkout@v7
       with:
-        repository: XiaoYouChR/Ghost-Downloader-3
+        repository: XiaoYouChR/Kelpie
         path: Kelpie
-        ref: v4.7.3
     - uses: actions/setup-go@v7
       with:
         go-version-file: Kelpie/go.mod
