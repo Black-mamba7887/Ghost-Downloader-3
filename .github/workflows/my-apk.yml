@@ -6,6 +6,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v7
+      with:
+        repository: XiaoYouChR/Ghost-Downloader-3
+        ref: v4.7.3
     - uses: actions/setup-python@v7
       with:
         python-version: '3.14'
@@ -34,6 +37,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v7
+      with:
+        repository: XiaoYouChR/Ghost-Downloader-3
+        ref: v4.7.3
     - uses: actions/setup-python@v7
       with:
         python-version: '3.14'
@@ -50,10 +56,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v7
+      with:
+        repository: XiaoYouChR/Ghost-Downloader-3
+        ref: v4.7.3
     - uses: actions/checkout@v7
       with:
-        repository: XiaoYouChR/Kelpie
+        repository: XiaoYouChR/Ghost-Downloader-3
         path: Kelpie
+        ref: v4.7.3
     - uses: actions/setup-go@v7
       with:
         go-version-file: Kelpie/go.mod
@@ -70,6 +80,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v7
+      with:
+        repository: XiaoYouChR/Ghost-Downloader-3
+        ref: v4.7.3
     - name: Fetch pre-built binaries
       working-directory: android/build-scripts
       run: ./fetch_android_libs.sh
@@ -88,10 +101,17 @@ jobs:
     steps:
     - name: Checkout
       uses: actions/checkout@v7
+      with:
+        repository: XiaoYouChR/Ghost-Downloader-3
+        ref: v4.7.3
+    - name: Get my patch
+      uses: actions/checkout@v7
+      with:
+        path: mine
     - name: Apply my changes
-      run: git apply "$(ls -v patches/*.patch | tail -1)"
+      run: git apply "$(ls -v "$GITHUB_WORKSPACE"/mine/patches/*.patch | tail -1)"
     - name: Free disk space
-      run: "sudo rm -rf /usr/share/dotnet /opt/ghc \\\n  /usr/local/share/boost /usr/local/share/powershell /opt/hostedtoolcache/CodeQL \\\n  \"${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}\" || true\nsudo docker image prune -af || true\ndf -h /\n"
+      run: "# \u4FDD\u7559 hostedtoolcache \u4E2D\u7684\u9884\u88C5 JDK \u4E0E Python\uFF0C\u907F\u514D setup-java \u7B49\u6B65\u9AA4\u4F9D\u8D56\u5916\u90E8 API \u91CD\u65B0\u4E0B\u8F7D\nsudo rm -rf /usr/share/dotnet /opt/ghc \\\n  /usr/local/share/boost /usr/local/share/powershell /opt/hostedtoolcache/CodeQL || true\nsudo docker image prune -af || true\ndf -h /\n"
     - uses: actions/download-artifact@v8
       with:
         name: libtorrent-arm64-v8a
@@ -119,10 +139,13 @@ jobs:
     - name: Use my signing key
       env:
         KEY: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
-      run: |
-        test -n "$KEY" || { echo "Secret DEBUG_KEYSTORE_BASE64 is missing"; exit 1; }
+      run: 'test -n "$KEY" || { echo "Secret DEBUG_KEYSTORE_BASE64 is missing"; exit 1; }
+
         mkdir -p ~/.android
+
         echo "$KEY" | base64 -d > ~/.android/debug.keystore
+
+        '
     - name: Build APK
       working-directory: android
       run: ./gradlew :app:assembleDebug
